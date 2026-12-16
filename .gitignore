@@ -1,0 +1,16 @@
+# Keep calculations and generated artifacts out of version control by default.
+*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/pes-builder.html
+!/parse_gaussian.py
+!/bond_lengths.py
+!/.github/
+!/.github/cover.png
+!/PES_diagrams/
+!/PES_diagrams/parse_irc.py
+!/tests/
+!/tests/test_editor.js
+!/analyze.py
+!/.github/example.png

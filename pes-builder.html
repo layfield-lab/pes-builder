@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src blob: data:; base-uri 'none'; form-action 'none'">
+<title>PES Builder · Layfield Lab</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#152b40;background:#f2f6f7;font:15px/1.5 system-ui,sans-serif}
+header{background:#0e233c;color:white;padding:24px 5%;display:flex;align-items:center;gap:20px;justify-content:space-between}
+h1,h2,p{margin:0}h1{font:36px Georgia,serif}
+small{font-size:11px;font-weight:700;letter-spacing:.16em;color:#097474;text-transform:uppercase}
+header small{color:#77e4ce}header p{color:#b9dcdf;font-size:13px}
+main{margin:28px auto;width:92%;max-width:1500px;display:grid;grid-template-columns:minmax(320px,360px) minmax(0,1fr);gap:20px;align-items:start}
+section{min-width:0;background:white;border:1px solid #d8e1e6;border-radius:14px;padding:22px;box-shadow:0 4px 15px #14324a06}
+h2{font-size:19px;margin-bottom:10px}
+label{display:block;font-size:13px;font-weight:600;margin:12px 0 4px}
+button,input,textarea,select{border:1px solid #c2d0d6;border-radius:7px;padding:9px 10px;font:inherit;color:inherit;background:white;max-width:100%}
+select,textarea,input{width:100%}button{cursor:pointer;font-size:14px;font-weight:600}
+button:hover{border-color:#007575;background:#ecfaf7}
+button.primary{background:#066b6a;color:white;border-color:#066b6a}
+button:disabled{opacity:.45;cursor:default}
+textarea{font:14px/1.7 ui-monospace,monospace;resize:vertical;white-space:pre}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.hint,summary{font-size:13px;color:#526a79}
+summary{cursor:pointer;font-weight:600}
+details{border-top:1px solid #dde6eb;padding-top:14px;margin-top:16px}
+#chart{overflow:auto}svg{display:block;width:100%;min-width:550px}
+#status{border-top:1px solid #dde6eb;padding-top:14px;margin-top:10px}
+#error,#message{color:#a02f25;font-size:14px}
+@media(max-width:900px){main{grid-template-columns:minmax(0,1fr)}header p{max-width:135px}section{padding:16px}}
+</style>
+<header><div><small>Layfield Lab</small><h1>PES Builder</h1></div><p>Offline editor · Files stay on this device</p></header>
+<main>
+<section>
+<small>01 / Input</small>
+<h2>Reaction profile</h2>
+<label for="title">Figure title</label>
+<input id="title" value="Two pathways · synthetic example" maxlength="60">
+<label for="quantity">Energy quantity</label>
+<select id="quantity"><option value="G">Gibbs free energy (G)</option><option value="E">Electronic energy (E)</option><option value="H">Enthalpy (H)</option></select>
+<label for="units">Input units</label>
+<select id="units"><option>kJ/mol</option><option>kcal/mol</option><option>Hartree</option></select>
+<label for="values">Stages and energies</label>
+<textarea spellcheck="false" rows="7" id="values">Stage,Path A,Path B
+Reactants,0,0
+TS 1,44,28
+Intermediate,12,6
+TS 2,33,49
+Products,-14,-14</textarea>
+<p class="hint">Paste comma- or tab-separated columns. Use one to four paths with the same stages and units. Keep commas out of labels.</p>
+<div class="row"><button id="clear">Clear example</button><button id="reset">Load example</button></div>
+<details>
+<summary>Read a Gaussian log locally</summary>
+<p class="hint">Select a completed, single-job log. Copy the reported Hartree value into the matching column. Use a consistent method and energy quantity throughout.</p>
+<input type="file" id="log" aria-label="Gaussian output" accept=".log,.out,.txt">
+<p id="message" role="status"></p>
+</details>
+</section>
+<section>
+<div class="row"><div><small>02 / Preview</small><h2>Energy diagram</h2></div>
+<div class="row"><button id="png">Save PNG</button><button class="primary" id="save">Save SVG</button></div></div>
+<div class="row">
+<div><label for="reference">Reference</label><select id="reference"><option value="each">Each path’s first stage</option><option value="shared">First path’s first stage</option></select></div>
+<div><label for="output">Display units</label><select id="output"><option>kJ/mol</option><option>kcal/mol</option></select></div>
+<div><label for="labels">Point labels</label><select id="labels"><option>Show values</option><option>Hide values</option></select></div>
+</div>
+<p id="error" role="alert"></p>
+<div id="chart"></div>
+<p id="status" class="hint" aria-live="polite"></p>
+<p class="hint">Solid bars mark stationary points. Dashed lines show stage order only. Use a shared reference only for energies on the same scale and with balanced compositions.</p>
+</section>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const scale = {'kJ/mol':1,'kcal/mol':4.184,Hartree:2625.499639};
+const palette=['#006e70','#b95022','#5441a0','#946015'];
+const example=$('values').value, originalTitle=$('title').value;
+function table(raw){
+  const rows=raw.split(/\r?\n/).filter(s=>s.trim()).map(s=>s.split(/,|\t/).map(v=>v.trim()));
+  if(rows.length<3) throw Error('Enter a header and at least two stages.');
+  const [, ...paths]=rows.shift();
+  if(!paths.length || paths.length>4 || paths.some(p=>!p || p.length>22) || new Set(paths).size!==paths.length)
+    throw Error('Give each of 1–4 paths a unique name of up to 22 characters.');
+  const stages=[],data=[];
+  for(const [name,...cells] of rows){
+    if(!name || name.length>22 || cells.length!==paths.length || cells.some(v=>!/^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(v)||!Number.isFinite(+v)))
+      throw Error('Check row '+(data.length+2)+'. Use a short stage name and one number per path.');
+    stages.push(name);
+    data.push(cells.map(Number));
+  }
+  return {paths,stages,data};
+}
+function text(parent,x,y,content,attr={}){
+  return add(parent,'text',{x,y,'text-anchor':'middle',fill:'#183044','font-size':16,...attr},content);
+}
+function add(parent,tag,attrs,content){
+  const node=document.createElementNS('http://www.w3.org/2000/svg',tag);
+  for(const [k,v] of Object.entries(attrs))node.setAttribute(k,v);
+  if(content!==undefined)node.textContent=content;
+  parent.append(node);
+  return node;
+}
+function draw(){
+  $('chart').replaceChildren();
+  $('error').textContent=$('status').textContent='';
+  $('png').disabled=$('save').disabled=true;
+  try{
+    const {paths,stages,data}=table($('values').value);
+    const factor=scale[$('units').value]/scale[$('output').value];
+    const shared=$('reference').value==='shared';
+    const series=paths.map((_,j)=>data.map(row=>(row[j]-data[0][shared?0:j])*factor));
+    const all=series.flat();
+    if(all.some(v=>!Number.isFinite(v)||Math.abs(v)>1e7))throw Error('Check the input units and energy differences.');
+    const low=Math.min(...all),high=Math.max(...all);
+    const step=(high-low)/6 || 1;
+    const labelWidth=Math.max(...stages.map(s=>s.length))*10+26;
+    const dx=Math.max(145,labelWidth,paths.length*78);
+    const width=Math.max(860,120+stages.length*dx,paths.length*245+60);
+    const x=i=>100+(i+.5)*(width-120)/stages.length;
+    const y=v=>460-(v-low)*315/(high-low||1);
+    const svg=add($('chart'),'svg',{viewBox:'0 0 '+width+' 590',width,height:590,role:'img','aria-label':'Relative energy diagram',style:'height:auto;font-family:Arial,sans-serif'});
+    svg.style.minWidth=width*.67+'px';
+    add(svg,'rect',{width,height:590,fill:'white'});
+    text(svg,width/2,40,$('title').value,{'font-size':23,'font-weight':600});
+    const unit=$('output').value;
+    text(svg,23,302,'Δ'+$('quantity').value+' ('+unit+')',{transform:'rotate(-90 23 302)'});
+    for(let i=0;i<=6;i++){
+      const v=low+i*step;
+      if(v>high+.001)break;
+      const yy=y(v);
+      add(svg,'line',{x1:95,x2:width-16,y1:yy,y2:yy,stroke:'#e0e8ec'});
+      text(svg,86,yy+5,+v.toFixed(2),{'text-anchor':'end','font-size':13});
+    }
+    stages.forEach((s,i)=>text(svg,x(i),518,s,{'font-weight':600}));
+    text(svg,width/2,561,'Reaction progress',{'font-size':17});
+    const span=paths.length===1?0:Math.min(78,dx/paths.length);
+    const half=paths.length===1?35:16;
+    series.forEach((values,j)=>{
+      const color=palette[j],key=width/2+(j-(paths.length-1)/2)*240;
+      text(svg,key,85,paths[j],{fill:color,'font-weight':700});
+      const xx=i=>x(i)+(j-(paths.length-1)/2)*span;
+      values.forEach((v,i)=>{
+        if(i)add(svg,'line',{x1:xx(i-1)+half,x2:xx(i)-half,y1:y(values[i-1]),y2:y(v),stroke:color,'stroke-dasharray':'6 5','stroke-width':2});
+        add(svg,'line',{x1:xx(i)-half,x2:xx(i)+half,y1:y(v),y2:y(v),stroke:color,'stroke-width':5});
+        if(!$('labels').selectedIndex)text(svg,xx(i),y(v)-12,v.toFixed(2),{fill:color,stroke:'white','stroke-width':4,'paint-order':'stroke','font-weight':600});
+      });
+    });
+    $('status').textContent=series.map((v,j)=>paths[j]+' · final − initial = '+(v.at(-1)-v[0]).toFixed(2)+' '+unit).join('     /     ');
+    $('png').disabled=$('save').disabled=false;
+  }catch(e){$('error').textContent=e.message;}
+}
+function gaussian(raw){
+  if((raw.match(/Normal termination of Gaussian/g)||[]).length!==1 || /Error termination|--Link1--|Entering Link 1 =.*\n[\s\S]*Entering Link 1 =/.test(raw))
+    throw Error('Use a normally terminated single Gaussian job.');
+  const fields={E:/SCF Done:.*?=\s*([-+.0-9DEde]+)/g,G:/Sum of electronic and thermal Free Energies=\s*([-+.0-9DEde]+)/g,H:/Sum of electronic and thermal Enthalpies=\s*([-+.0-9DEde]+)/g};
+  const result=[];
+  for(const [k,pattern] of Object.entries(fields)){
+    const hits=[...raw.matchAll(pattern)];
+    if(k!=='E' && hits.length>1)throw Error('Multiple thermochemistry blocks detected. Split the jobs first.');
+    if(hits.length){
+      const value=Number(hits.at(-1)[1].replace(/[Dd]/,'e'));
+      if(Number.isFinite(value))result.push((k==='E'?'Final SCF E':k)+' = '+value);
+    }
+  }
+  if(!result.length)throw Error('No supported energies found.');
+  return result.join(' • ')+' (Hartree)';
+}
+$('log').onchange=async()=>{
+  const file=$('log').files[0];
+  $('message').textContent='';
+  if(!file)return;
+  try{
+    if(file.size>1e8)throw Error('Choose a log under 100 MB.');
+    const output=gaussian(await file.text());
+    if(file===$('log').files[0])$('message').textContent=output;
+  }catch(e){if(file===$('log').files[0])$('message').textContent=e.message;}
+};
+function download(blob,name){
+  const url=URL.createObjectURL(blob),a=document.createElement('a');
+  a.download=name;
+  a.href=url;
+  a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),30000);
+}
+function figure(){
+  const svg=$('chart').firstChild.cloneNode(true);
+  svg.style.removeProperty('min-width');
+  svg.style.removeProperty('height');
+  return new Blob([new XMLSerializer().serializeToString(svg)],{type:'image/svg+xml;charset=utf-8'});
+}
+$('save').onclick=()=>download(figure(),'profile.svg');
+$('png').onclick=async()=>{
+  const url=URL.createObjectURL(figure());
+  try{
+    const img=new Image();
+    img.src=url;
+    await img.decode();
+    const canvas=document.createElement('canvas');
+    canvas.width=img.width*3;
+    canvas.height=img.height*3;
+    canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);
+    canvas.toBlob(blob=>blob?download(blob,'profile.png'):$('error').textContent='Try SVG for this size.');
+  }catch(e){$('error').textContent='PNG export failed. Try SVG.';}
+  finally{URL.revokeObjectURL(url);}
+};
+for(const field of document.querySelectorAll('select,textarea,#title'))field.oninput=draw;
+function loadExample(load){
+  $('values').value=load?example:'Stage,Path A\n';
+  $('title').value=load?originalTitle:'';
+  $('log').value=$('message').textContent='';
+  document.querySelectorAll('select').forEach(s=>s.selectedIndex=0);
+  draw();
+}
+$('clear').onclick=()=>loadExample(false);
+$('reset').onclick=()=>loadExample(true);
+draw();
+</script>
+</html>
